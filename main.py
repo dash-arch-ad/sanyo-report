@@ -1,12 +1,20 @@
 import os
 import json
+import logging
+import re
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from urllib.parse import parse_qs, urlsplit
+
 import requests
 import gspread
 from zoneinfo import ZoneInfo
 from datetime import datetime, date, timedelta
 from oauth2client.service_account import ServiceAccountCredentials
 
-META_API_VERSION = "v25.0"
+META_API_VERSION = "v27.0"
 GOOGLE_ADS_API_VERSION = "v24"
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -24,14 +32,21 @@ def main():
     print("=== Start Meta + Google Export ===")
 
     config = load_secret()
-    mask_sensitive_values(config)
 
     resolved = resolve_config(config)
     validate_config(resolved)
 
-    meta_2m_ranges = get_monthly_ranges(months=2)
+    sheet = resolved["sheet"]
+    spreadsheet = connect_spreadsheet(sheet["spreadsheet_id"], sheet["google_service_account"])
+    with export_lock(spreadsheet) as owner:
+        export_reports(spreadsheet, sheet, owner, resolved)
+    print("=== Completed ===")
+
+
+def export_reports(spreadsheet, sheet, owner, resolved):
     meta_6m_ranges = get_monthly_ranges(months=6)
-    google_2m_ranges = get_monthly_ranges(months=2)
+    meta_2m_ranges = meta_6m_ranges[-2:]
+    google_2m_ranges = meta_2m_ranges
 
     meta_rows = []
     for account in resolved["meta"]["accounts"]:
@@ -52,26 +67,12 @@ def main():
         daily_until=google_2m_ranges[-1]["until"],
     )
 
-    spreadsheet = connect_spreadsheet(
-        sheet_id=resolved["sheet"]["spreadsheet_id"],
-        google_creds_dict=resolved["sheet"]["google_service_account"],
-    )
-
-    write_meta_sheet(
-        spreadsheet=spreadsheet,
-        sheet_name=resolved["sheet"]["meta_worksheet_name"],
-        rows=sort_meta_rows(meta_rows),
-    )
-
-    write_google_sheet(
-        spreadsheet=spreadsheet,
-        sheet_name=resolved["sheet"]["google_worksheet_name"],
-        rows=sort_google_rows(google_rows),
-    )
-
+    publish_reports(spreadsheet, owner, [
+        (sheet["meta_worksheet_name"], META_HEADER, sort_meta_rows(meta_rows)),
+        (sheet["google_worksheet_name"], GOOGLE_HEADER, sort_google_rows(google_rows)),
+    ])
     print(f"Meta rows written: {len(meta_rows)}")
     print(f"Google rows written: {len(google_rows)}")
-    print("=== Completed ===")
 
 
 def load_secret():
@@ -79,15 +80,7 @@ def load_secret():
     if not secret_env:
         raise RuntimeError("APP_SECRET_JSON is not set")
 
-    try:
-        return json.loads(secret_env)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"APP_SECRET_JSON is invalid JSON: {e}") from e
-
-
-def mask_sensitive_values(config):
-    # CodeQL対策：secret値をGitHubログへ出力しない
-    return
+    return json.loads(secret_env)
 
 
 def resolve_config(config):
@@ -182,6 +175,8 @@ def normalize_meta_act_id(raw_act_id):
         .replace("act", "")
         .strip()
     )
+    if not re.fullmatch(r"[0-9]+", cleaned):
+        raise ExportError("Invalid Meta account ID.")
     return f"act_{cleaned}"
 
 
@@ -418,7 +413,6 @@ def fetch_meta_insights(
     url = f"https://graph.facebook.com/{META_API_VERSION}/{act_id}/insights"
 
     params = {
-        "access_token": token,
         "level": level,
         "time_range": json.dumps({
             "since": since.strftime("%Y-%m-%d"),
@@ -433,38 +427,100 @@ def fetch_meta_insights(
         params["breakdowns"] = ",".join(breakdowns)
 
     all_rows = []
-
+    seen = set()
     while True:
-        response = requests.get(url, params=params, timeout=180)
+        payload = request_json("Meta API", "GET", url, headers={"Authorization": f"Bearer {token}"},
+                               params=params, timeout=180)
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ExportError("Meta API returned invalid data.")
+        for row in payload["data"]:
+            if not isinstance(row, dict):
+                raise ExportError("Meta API returned an invalid row.")
+            count_value(row.get("instagram_profile_visits"), "Meta API")
+            required_names = list(breakdowns or [])
+            if level == "ad":
+                required_names.extend(("campaign_name", "adset_name", "ad_name"))
+            elif breakdowns:
+                required_names.append("campaign_name")
+            if any(not isinstance(row.get(key), str) or not row[key] for key in required_names):
+                raise ExportError("Meta API returned an incomplete dimension.")
+            if time_increment == "1":
+                day = row.get("date_start")
+                if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+                    raise ExportError("Meta API returned an invalid date.")
+                if not since <= date.fromisoformat(day) <= until:
+                    raise ExportError("Meta API returned an out-of-range date.")
+        all_rows.extend(payload["data"])
+        paging = payload.get("paging", {})
+        if not isinstance(paging, dict):
+            raise ExportError("Meta API returned invalid paging.")
+        if "next" not in paging:
+            return all_rows
+        cursor = next_cursor(url, paging, params)
+        if cursor in seen or cursor == token:
+            raise ExportError("Meta API returned an invalid or repeated cursor.")
+        seen.add(cursor)
+        params["after"] = cursor
 
-        try:
-            response.raise_for_status()
-        except requests.HTTPError as e:
-            raise RuntimeError(
-                f"Meta API request failed. act_id={act_id}, status={response.status_code}, body={truncate_text(response.text)}"
-            ) from e
 
+def next_cursor(endpoint, paging, params):
+    if not isinstance(paging["next"], str):
+        raise ExportError("Meta API returned invalid paging.")
+    target = urlsplit(paging["next"])
+    expected = urlsplit(endpoint)
+    if (target.scheme, target.netloc, target.path) != (expected.scheme, expected.netloc, expected.path):
+        raise ExportError("Meta API returned an unexpected paging destination.")
+    query = parse_qs(target.query, keep_blank_values=True)
+    if target.fragment or set(query) - (set(params) | {"after", "access_token"}):
+        raise ExportError("Meta API returned unsupported paging.")
+    cursors = paging.get("cursors", {})
+    if not isinstance(cursors, dict):
+        raise ExportError("Meta API returned invalid cursors.")
+    candidates = query.get("after", [])
+    if len(candidates) > 1:
+        raise ExportError("Meta API returned ambiguous paging.")
+    cursor = cursors.get("after", candidates[0] if candidates else None)
+    if not isinstance(cursor, str) or not cursor or (candidates and candidates != [cursor]):
+        raise ExportError("Meta API returned unsupported paging.")
+    return cursor
+
+
+class ExportError(Exception):
+    """Contains only fixed operation labels and validated numeric diagnostics."""
+
+
+def request_json(label, method, url, **kwargs):
+    try:
+        response = requests.request(method, url, allow_redirects=False, **kwargs)
+    except requests.RequestException:
+        raise ExportError(f"{label} connection failed.") from None
+    status = response.status_code
+    try:
         payload = response.json()
+    except ValueError:
+        raise ExportError(f"{label} returned invalid JSON (HTTP {status}).") from None
+    if not 200 <= status < 300 or (isinstance(payload, dict) and "error" in payload):
+        details = []
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            for key in ("code", "error_subcode"):
+                if type(error.get(key)) is int:
+                    details.append(f"{key}={error[key]}")
+        reason = ", ".join([f"HTTP {status}", *details])
+        raise ExportError(f"{label} failed ({reason}).")
+    return payload
 
-        if "error" in payload:
-            raise RuntimeError(
-                f"Meta API error: {json.dumps(payload['error'], ensure_ascii=False)}"
-            )
 
-        all_rows.extend(payload.get("data", []))
-
-        next_url = payload.get("paging", {}).get("next")
-        if not next_url:
-            break
-
-        url = next_url
-        params = None
-
-    return all_rows
+def count_value(value, label):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        return int(value)
+    raise ExportError(f"{label} returned an invalid or missing count.")
 
 
 def extract_instagram_profile_visits(item):
-    return to_int(item.get("instagram_profile_visits"))
+    return count_value(item["instagram_profile_visits"], "Meta API")
 
 
 def make_meta_row(
@@ -646,8 +702,8 @@ def make_google_row(scope, month, day, channel, campaign, unique_users):
 
 
 def refresh_google_ads_access_token(client_id, client_secret, refresh_token):
-    response = requests.post(
-        "https://oauth2.googleapis.com/token",
+    payload = request_json(
+        "Google OAuth", "POST", "https://oauth2.googleapis.com/token",
         data={
             "client_id": client_id,
             "client_secret": client_secret,
@@ -657,20 +713,10 @@ def refresh_google_ads_access_token(client_id, client_secret, refresh_token):
         timeout=120,
     )
 
-    try:
-        response.raise_for_status()
-    except requests.HTTPError as e:
-        raise RuntimeError(
-            f"Google OAuth token refresh failed. status={response.status_code}, body={truncate_text(response.text)}"
-        ) from e
+    access_token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise ExportError("Google OAuth returned an invalid access token.")
 
-    payload = response.json()
-    access_token = payload.get("access_token")
-
-    if not access_token:
-        raise RuntimeError(
-            f"Google OAuth token refresh returned no access_token: {payload}"
-        )
 
     print("Google Ads OAuth token refreshed successfully")
     return access_token
@@ -703,34 +749,38 @@ def google_ads_search_stream(
     if summary_row_setting:
         body["summaryRowSetting"] = summary_row_setting
 
-    response = requests.post(url, headers=headers, json=body, timeout=120)
-
-    try:
-        response.raise_for_status()
-    except requests.HTTPError as e:
-        raise RuntimeError(
-            f"Google Ads API request failed. status={response.status_code}, body={truncate_text(response.text)}"
-        ) from e
-
-    payload = response.json()
-
-    if isinstance(payload, dict) and "error" in payload:
-        raise RuntimeError(
-            f"Google Ads API error: {truncate_text(json.dumps(payload['error'], ensure_ascii=False))}"
-        )
-
+    payload = request_json("Google Ads API", "POST", url, headers=headers, json=body, timeout=120)
     if not isinstance(payload, list):
-        raise RuntimeError(
-            f"Google Ads API unexpected response shape: {truncate_text(json.dumps(payload, ensure_ascii=False))}"
-        )
-
+        raise ExportError("Google Ads API returned an invalid stream.")
     all_rows = []
     summary_row = None
-
     for chunk in payload:
-        all_rows.extend(chunk.get("results", []))
-        if chunk.get("summaryRow"):
+        if not isinstance(chunk, dict) or "error" in chunk:
+            raise ExportError("Google Ads API returned an invalid stream chunk.")
+        if "results" not in chunk and "summaryRow" not in chunk:
+            # The API may return just the requested field mask for a zero-result stream.
+            mask = chunk.get("fieldMask")
+            if not isinstance(mask, str) or not {"metrics.uniqueUsers", "metrics.unique_users"}.intersection(mask.split(",")):
+                raise ExportError("Google Ads API returned an incomplete stream.")
+        results = chunk.get("results", [])
+        if not isinstance(results, list):
+            raise ExportError("Google Ads API returned invalid results.")
+        for row in results:
+            count_value(get_nested(row, "metrics", "uniqueUsers", default=None), "Google Ads API")
+            if not summary_row_setting:
+                name = get_nested(row, "campaign", "name")
+                channel = get_nested(row, "campaign", "advertisingChannelType")
+                if not isinstance(name, str) or not name or channel not in GOOGLE_CHANNELS:
+                    raise ExportError("Google Ads API returned an incomplete campaign.")
+        all_rows.extend(results)
+        if "summaryRow" in chunk:
+            if summary_row is not None:
+                raise ExportError("Google Ads API returned duplicate summary rows.")
             summary_row = chunk["summaryRow"]
+            count_value(get_nested(summary_row, "metrics", "uniqueUsers", default=None), "Google Ads API")
+    if summary_row_setting and all_rows and summary_row is None:
+        raise ExportError("Google Ads API returned no summary for nonempty results.")
+
 
     return {
         "results": all_rows,
@@ -756,49 +806,120 @@ def connect_spreadsheet(sheet_id, google_creds_dict):
     return spreadsheet
 
 
-def write_meta_sheet(spreadsheet, sheet_name, rows):
-    header = [[
-        "media",
-        "scope",
-        "month",
-        "day",
-        "account",
-        "campaign",
-        "ad_set",
-        "ad",
-        "detail",
-        "instagram_profile_visits",
-    ]]
-
-    write_rows(spreadsheet, sheet_name, header, rows)
+META_HEADER = ["media", "scope", "month", "day", "account", "campaign", "ad_set",
+               "ad", "detail", "instagram_profile_visits"]
+GOOGLE_HEADER = ["media", "scope", "month", "day", "channel", "campaign", "unique users"]
+LOCK_NAME = "sanyo_export_lock_v1"
+LOCK_PREFIX = "_sanyo_export_"
+LEASE_SECONDS = 3 * 60 * 60
 
 
-def write_google_sheet(spreadsheet, sheet_name, rows):
-    header = [[
-        "media",
-        "scope",
-        "month",
-        "day",
-        "channel",
-        "campaign",
-        "unique users",
-    ]]
+def active_lock(book):
+    metadata = book.fetch_sheet_metadata(params={
+        "fields": "sheets(properties(sheetId,title,hidden)),namedRanges(namedRangeId,name,range(sheetId))"
+    })
+    for item in metadata.get("namedRanges", []):
+        if item["name"].casefold() != LOCK_NAME:
+            continue
+        guard_id = item["namedRangeId"]
+        sheet_id = item["range"]["sheetId"]
+        for sheet in metadata["sheets"]:
+            props = sheet["properties"]
+            if props["sheetId"] != sheet_id:
+                continue
+            title = props["title"]
+            match = re.fullmatch(LOCK_PREFIX + r"([0-9]+)_([a-f0-9]{32})", title)
+            if match and props.get("hidden") and guard_id == "sanyo_" + match[2]:
+                return (guard_id, sheet_id, title, int(match[1]))
+        raise ExportError("Sheets lock metadata is invalid.")
+    return None
 
-    write_rows(spreadsheet, sheet_name, header, rows)
+
+def remove_lock(owner):
+    # Both operations are atomic. A retired owner cannot delete a successor's tab.
+    return [
+        {"deleteNamedRange": {"namedRangeId": owner[0]}},
+        {"deleteSheet": {"sheetId": owner[1]}},
+    ]
 
 
-def write_rows(spreadsheet, sheet_name, header, rows):
+@contextmanager
+def export_lock(book):
+    previous = active_lock(book)
+    now = int(time.time())
+    if previous and previous[3] > now:
+        raise ExportError("Another export holds the Sheets lock.")
+    nonce = uuid.uuid4().hex
+    sheet_id = 1 + uuid.uuid4().int % 2147483646
+    expires = now + LEASE_SECONDS
+    title = f"{LOCK_PREFIX}{expires}_{nonce}"
+    guard_id = "sanyo_" + nonce
+    owner = (guard_id, sheet_id, title, expires)
+    commands = remove_lock(previous) if previous else []
+    commands.extend([
+        {"addSheet": {"properties": {
+            "sheetId": sheet_id, "title": title, "hidden": True,
+            "gridProperties": {"rowCount": 1, "columnCount": 1},
+        }}},
+        {"addNamedRange": {"namedRange": {
+            "namedRangeId": guard_id, "name": LOCK_NAME,
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                      "startColumnIndex": 0, "endColumnIndex": 1},
+        }}},
+    ])
     try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-        worksheet.clear()
-        worksheet.update("A1", header + rows, value_input_option="USER_ENTERED")
+        book.batch_update({"requests": commands})
+    except Exception:
+        if active_lock(book) != owner:
+            raise ExportError("Sheets lock acquisition failed or another export is running.") from None
+    try:
+        yield owner
+    finally:
+        try:
+            book.batch_update({"requests": remove_lock(owner)})
+        except Exception:
+            if active_lock(book) == owner:
+                print("Sheets lock release unconfirmed. The lease expires automatically.", file=sys.stderr)
 
-    except gspread.WorksheetNotFound as e:
-        raise RuntimeError(
-            f"Worksheet not found: {sheet_name}. Please create this sheet manually."
-        ) from e
-    except Exception as e:
-        raise RuntimeError(f"Write error ({sheet_name}): {repr(e)}") from e
+
+def publish_reports(book, owner, reports):
+    marker_range = f"'{owner[2]}'!A1"
+    writes = [{"range": marker_range, "values": [["PUBLISHED"]]}]
+    growth = []
+    targets = set()
+    for title, header, rows in reports:
+        sheet = book.worksheet(title)
+        if sheet.id in targets or sheet.id == owner[1]:
+            raise ExportError("Sheets report destinations must be distinct.")
+        targets.add(sheet.id)
+        tab = "'" + title.replace("'", "''") + "'"
+        width = len(header)
+        last_column = chr(ord("A") + min(width, sheet.col_count) - 1)
+        previous = book.values_get(f"{tab}!A:{last_column}", params={"valueRenderOption": "FORMULA"})
+        values = [header, *rows]
+        # An empty string removes the old cell value under USER_ENTERED.
+        values.extend([[""] * width for _ in range(len(previous.get("values", [])) - len(values))])
+        writes.append({"range": f"{tab}!A1", "values": values})
+        for dimension, needed, available in (("ROWS", len(values), sheet.row_count),
+                                              ("COLUMNS", width, sheet.col_count)):
+            if needed > available:
+                growth.append({"appendDimension": {"sheetId": sheet.id, "dimension": dimension,
+                                                   "length": needed - available}})
+    if growth:
+        # The no-op ID-based update fences capacity changes after a lease takeover.
+        guard = {"updateNamedRange": {"namedRange": {"namedRangeId": owner[0], "name": LOCK_NAME},
+                                      "fields": "name"}}
+        book.batch_update({"requests": [guard, *growth]})
+    try:
+        # The unique marker tab disappears on takeover, invalidating the whole batch.
+        book.values_batch_update({"valueInputOption": "USER_ENTERED", "data": writes})
+    except Exception:
+        try:
+            marker = book.values_get(marker_range).get("values")
+        except Exception:
+            raise ExportError("Sheets publication outcome is unknown.") from None
+        if marker != [["PUBLISHED"]]:
+            raise ExportError("Sheets publication was not confirmed.") from None
 
 
 def sort_meta_rows(rows):
@@ -874,12 +995,11 @@ def to_int(value):
         return 0
 
 
-def truncate_text(value, limit=800):
-    value = str(value)
-    if len(value) <= limit:
-        return value
-    return value[:limit] + "...(truncated)"
-
-
 if __name__ == "__main__":
-    main()
+    logging.disable(logging.CRITICAL)
+    try:
+        main()
+    except ExportError as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit("Export failed. Check configuration, response format or Sheets access.")
