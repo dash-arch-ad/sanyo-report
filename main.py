@@ -583,10 +583,10 @@ def fetch_google_rows(google_ads_conf, monthly_ranges, daily_since, daily_until)
                 response.get("summary_row"),
                 "metrics",
                 "uniqueUsers",
-                default=0,
+                default=None,
             )
 
-            if to_int(unique_users) <= 0:
+            if unique_users is None or int(unique_users) == 0:
                 continue
 
             rows.append(make_google_row(
@@ -626,10 +626,10 @@ def fetch_google_rows(google_ads_conf, monthly_ranges, daily_since, daily_until)
                 response.get("summary_row"),
                 "metrics",
                 "uniqueUsers",
-                default=0,
+                default=None,
             )
 
-            if to_int(unique_users) <= 0:
+            if unique_users is None or int(unique_users) == 0:
                 continue
 
             rows.append(make_google_row(
@@ -664,9 +664,9 @@ def fetch_google_rows(google_ads_conf, monthly_ranges, daily_since, daily_until)
         )
 
         for item in response["results"]:
-            unique_users = get_nested(item, "metrics", "uniqueUsers", default=0)
+            unique_users = get_nested(item, "metrics", "uniqueUsers", default=None)
 
-            if to_int(unique_users) <= 0:
+            if unique_users is None or int(unique_users) == 0:
                 continue
 
             api_channel = get_nested(
@@ -697,7 +697,7 @@ def make_google_row(scope, month, day, channel, campaign, unique_users):
         day or "",
         channel or "",
         campaign or "",
-        to_int(unique_users),
+        int(unique_users),
     ]
 
 
@@ -720,6 +720,18 @@ def refresh_google_ads_access_token(client_id, client_secret, refresh_token):
 
     print("Google Ads OAuth token refreshed successfully")
     return access_token
+
+
+def validate_google_reach(row, section):
+    if not isinstance(row, dict):
+        raise ExportError(f"Google Ads API returned an invalid {section} row.")
+    metrics = row.get("metrics", {})
+    if not isinstance(metrics, dict):
+        raise ExportError(f"Google Ads API returned invalid {section} metrics.")
+    # Google can omit reach below privacy or quality thresholds. The report
+    # excludes rows without reported reach, as it does rows with explicit zero.
+    if "uniqueUsers" in metrics:
+        count_value(metrics["uniqueUsers"], f"Google Ads API {section} uniqueUsers")
 
 
 def google_ads_search_stream(
@@ -766,18 +778,18 @@ def google_ads_search_stream(
         if not isinstance(results, list):
             raise ExportError("Google Ads API returned invalid results.")
         for row in results:
-            count_value(get_nested(row, "metrics", "uniqueUsers", default=None), "Google Ads API")
+            validate_google_reach(row, "campaign")
             if not summary_row_setting:
                 name = get_nested(row, "campaign", "name")
                 channel = get_nested(row, "campaign", "advertisingChannelType")
-                if not isinstance(name, str) or not name or channel not in GOOGLE_CHANNELS:
+                if not isinstance(name, str) or not name or not isinstance(channel, str) or channel not in GOOGLE_CHANNELS:
                     raise ExportError("Google Ads API returned an incomplete campaign.")
         all_rows.extend(results)
         if "summaryRow" in chunk:
             if summary_row is not None:
                 raise ExportError("Google Ads API returned duplicate summary rows.")
             summary_row = chunk["summaryRow"]
-            count_value(get_nested(summary_row, "metrics", "uniqueUsers", default=None), "Google Ads API")
+            validate_google_reach(summary_row, "summary")
     if summary_row_setting and all_rows and summary_row is None:
         raise ExportError("Google Ads API returned no summary for nonempty results.")
 
