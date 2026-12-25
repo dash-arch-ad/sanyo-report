@@ -1,154 +1,236 @@
-import os
+# -*- coding: utf-8 -*-
+import csv
+import http.client
+import io
 import json
 import logging
+import math
+import os
 import re
 import sys
 import time
 import uuid
 from contextlib import contextmanager
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, unquote
 
 import requests
 import gspread
 from zoneinfo import ZoneInfo
 from datetime import datetime, date, timedelta
-from oauth2client.service_account import ServiceAccountCredentials
+from google.oauth2.service_account import Credentials
+from google.auth.transport.requests import AuthorizedSession, Request
 
 META_API_VERSION = "v27.0"
-GOOGLE_ADS_API_VERSION = "v24"
+PINTEREST_API = "https://api.pinterest.com/v5"
 JST = ZoneInfo("Asia/Tokyo")
+RUN_STARTED = datetime.now(JST)
+SHEETS_EPOCH = date(1899, 12, 30)
+META_METRICS = ["instagram_profile_visits", "instagram_profile_follow"]
+PINTEREST_METRIC = "TOTAL_PAGE_VISIT"
+HEADER = ["media", "scope", "month", "day", "account", "campaign", "ad_set",
+          "ad", "detail", *META_METRICS, "TOTAL_PAGE_VISIT"]
+GENDER_MAP = {"male": "男性", "female": "女性", "unknown": "不明"}
+PLATFORM_MAP = {"instagram": "Instagram", "facebook": "Facebook",
+                "audience_network": "Audience Network", "threads": "Threads",
+                "messenger": "Messenger", "uncategorized": "Uncategorized"}
+_LOG_FD = None
 
-DEFAULT_META_WORKSHEET_NAME = "gitreport"
-DEFAULT_GOOGLE_WORKSHEET_NAME = "gitreport2"
 
-GOOGLE_CHANNELS = {
-    "VIDEO": "YouTube",
-    "DISPLAY": "Googleディスプレイ",
-    "DEMAND_GEN": "デマンドジェネレーション",
-}
+def suppress_output():
+    global _LOG_FD
+    _LOG_FD = os.dup(1)
+    os.set_inheritable(_LOG_FD, False)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    logging.disable(sys.maxsize)
+    http.client.HTTPConnection.debuglevel = 0
+
+
+def report(message):
+    if _LOG_FD is not None:
+        os.write(_LOG_FD, (message + "\n").encode("utf-8"))
+
+
+class ExportError(Exception):
+    """Contains only fixed operation labels and validated numeric diagnostics."""
+
+
+class NoRedirectSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        kwargs["allow_redirects"] = False
+        return super().request(method, url, **kwargs)
+
+
+def new_session():
+    session = NoRedirectSession()
+    session.trust_env = False
+    return session
+
+
+def validate_token(value):
+    if (not isinstance(value, str) or not value or len(value) > 16384
+            or any(ord(c) < 33 or ord(c) > 126 for c in value)):
+        raise ExportError("Invalid or missing API token.")
+    return value
+
+
+def reject_credential_cursor(cursor, token):
+    if not isinstance(cursor, str) or not cursor or len(cursor) > 16384:
+        raise ExportError("Invalid API cursor.")
+    decoded = unquote(cursor)
+    if token in cursor or token in decoded or "access_token" in decoded.casefold():
+        raise ExportError("Credentials in API cursor.")
+    if "://" in decoded or any(c.isspace() for c in decoded):
+        raise ExportError("Invalid API cursor.")
+    return cursor
+
+
+def request_json(label, method, url, **kwargs):
+    with new_session() as session:
+        response = request_response(session, label, method, url, **kwargs)
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ExportError(f"{label} returned invalid JSON (HTTP {response.status_code}).") from None
+        if isinstance(payload, dict) and "error" in payload:
+            raise_api_error(label, response.status_code, payload)
+        return payload
+
+
+def raise_api_error(label, status, payload):
+    details = []
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        source = error if isinstance(error, dict) else payload
+        for key in ("code", "error_subcode"):
+            value = source.get(key)
+            if type(value) is int and 0 <= value <= 2147483647:
+                details.append(f"{key}={value}")
+    reason = ", ".join([f"HTTP {status}", *details])
+    raise ExportError(f"{label} failed ({reason}).")
+
+
+def request_response(session, label, method, url, **kwargs):
+    try:
+        response = session.request(method, url, allow_redirects=False, **kwargs)
+    except requests.RequestException:
+        raise ExportError(f"{label} connection failed.") from None
+    status = response.status_code
+    if type(status) is not int or not 100 <= status <= 599:
+        raise ExportError("Invalid HTTP status.")
+    if not 200 <= status < 300:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        raise_api_error(label, status, payload)
+    return response
 
 
 def main():
-    print("=== Start Meta + Google Export ===")
-
-    config = load_secret()
-
-    resolved = resolve_config(config)
-    validate_config(resolved)
-
+    report("=== Start Meta + Pinterest Export ===")
+    resolved = resolve_config(load_secret())
     sheet = resolved["sheet"]
     spreadsheet = connect_spreadsheet(sheet["spreadsheet_id"], sheet["google_service_account"])
     with export_lock(spreadsheet) as owner:
-        export_reports(spreadsheet, sheet, owner, resolved)
-    print("=== Completed ===")
+        export_reports(spreadsheet, owner, resolved)
+    report("=== Completed ===")
 
 
-def export_reports(spreadsheet, sheet, owner, resolved):
-    meta_6m_ranges = get_monthly_ranges(months=6)
-    meta_2m_ranges = meta_6m_ranges[-2:]
-    google_2m_ranges = meta_2m_ranges
-
-    meta_rows = []
+def export_reports(spreadsheet, owner, resolved):
+    # Each destination has its own rolling six-month summary.
+    # The two summary windows overlap: seven unique months are needed.
+    ranges = get_monthly_ranges(7)
+    targets = ranges[-2:]
+    rows = []
     for account in resolved["meta"]["accounts"]:
-        meta_rows.extend(fetch_meta_rows(
-            act_id=account["id"],
-            account_name=account["name"],
-            token=resolved["meta"]["token"],
-            ranges_2m=meta_2m_ranges,
-            ranges_6m=meta_6m_ranges,
-            daily_since=meta_2m_ranges[0]["since"],
-            daily_until=meta_2m_ranges[-1]["until"],
-        ))
+        rows.extend(fetch_meta_rows(account["id"], account["name"],
+                                   resolved["meta"]["token"], targets, ranges))
+    report(f"Meta rows retrieved: {len(rows)}")
+    pinterest_rows = []
+    for account in resolved["pinterest"]["accounts"]:
+        pinterest_rows.extend(fetch_pinterest_rows(account["id"], account["name"],
+                                                  resolved["pinterest"]["token"], targets, ranges))
+    report(f"Pinterest rows retrieved: {len(pinterest_rows)}")
+    rows.extend(pinterest_rows)
+    reports = split_reports(rows, targets)
+    publish_reports(spreadsheet, owner, reports)
+    report(f"Rows written: {sum(len(items) for _, _, items in reports)}")
 
-    google_rows = fetch_google_rows(
-        google_ads_conf=resolved["google_ads"],
-        monthly_ranges=google_2m_ranges,
-        daily_since=google_2m_ranges[0]["since"],
-        daily_until=google_2m_ranges[-1]["until"],
-    )
 
-    publish_reports(spreadsheet, owner, [
-        (sheet["meta_worksheet_name"], META_HEADER, sort_meta_rows(meta_rows)),
-        (sheet["google_worksheet_name"], GOOGLE_HEADER, sort_google_rows(google_rows)),
-    ])
-    print(f"Meta rows written: {len(meta_rows)}")
-    print(f"Google rows written: {len(google_rows)}")
+def split_reports(rows, targets):
+    reports = []
+    for period in targets:
+        month = period["since"]
+        lower = date_serial(add_months(month, -5))
+        upper = date_serial(month)
+        selected = [row for row in rows
+                    if (lower <= row[2] <= upper if row[1] == "month" else row[2] == upper)]
+        reports.append((month.strftime("%Y%m"), HEADER, sort_rows(selected)))
+    return reports
 
 
 def load_secret():
-    secret_env = os.environ.get("APP_SECRET_JSON")
-    if not secret_env:
-        raise RuntimeError("APP_SECRET_JSON is not set")
+    try:
+        return json.loads(os.environ["APP_SECRET_JSON"])
+    except (KeyError, ValueError, TypeError):
+        raise ExportError("Invalid or missing APP_SECRET_JSON configuration.") from None
 
-    return json.loads(secret_env)
+
+def resolve_accounts(conf, fallback=None, pinterest=False):
+    accounts = conf.get("accounts")
+    if not accounts:
+        ids = conf.get("account_ids") or []
+        accounts = [{"id": value, "name": value} for value in ids]
+    if not accounts:
+        single = conf.get("account_id") or fallback
+        if single:
+            accounts = [{"id": single, "name": conf.get("account_name") or single}]
+    if not isinstance(accounts, list) or not accounts:
+        raise ExportError("Invalid or missing advertising accounts.")
+    result = []
+    seen = set()
+    for account in accounts:
+        if not isinstance(account, dict) or not account.get("id"):
+            raise ExportError("Invalid advertising account.")
+        raw = str(account["id"]).strip()
+        if pinterest:
+            if not re.fullmatch(r"[0-9]{1,18}", raw):
+                raise ExportError("Invalid Pinterest account ID.")
+            normalized = raw
+        else:
+            normalized = normalize_meta_act_id(raw)
+        if normalized in seen:
+            raise ExportError("Duplicate advertising account.")
+        seen.add(normalized)
+        name = str(account.get("name") or raw)
+        result.append({"id": normalized, "name": name})
+    return result
 
 
 def resolve_config(config):
-    meta_conf = config.get("meta", {})
-    google_ads_conf = config.get("google_ads", {})
-    sheets_conf = config.get("sheets", {})
-
-    accounts = meta_conf.get("accounts")
-    if not accounts:
-        # 旧形式への保険
-        account_ids = meta_conf.get("account_ids", [])
-        accounts = [{"id": account_id, "name": account_id} for account_id in account_ids]
-
-    if not accounts:
-        single_account_id = meta_conf.get("account_id") or config.get("m_act_id")
-        if single_account_id:
-            accounts = [{"id": single_account_id, "name": single_account_id}]
-
-    google_service_account = config.get("gcp_service_account") or config.get("g_creds")
-
-    return {
-        "meta": {
-            "token": meta_conf.get("token") or config.get("m_token"),
-            "accounts": accounts or [],
-        },
-        "google_ads": {
-            "developer_token": google_ads_conf.get("developer_token"),
-            "client_id": google_ads_conf.get("client_id"),
-            "client_secret": google_ads_conf.get("client_secret"),
-            "refresh_token": google_ads_conf.get("refresh_token"),
-            "customer_id": normalize_customer_id(google_ads_conf.get("customer_id")),
-            "login_customer_id": normalize_customer_id(
-                google_ads_conf.get("login_customer_id")
-            ),
-        },
-        "sheet": {
-            "spreadsheet_id": sheets_conf.get("spreadsheet_id") or config.get("s_id"),
-            "meta_worksheet_name": (
-                sheets_conf.get("meta_worksheet_name")
-                or DEFAULT_META_WORKSHEET_NAME
-            ),
-            "google_worksheet_name": (
-                sheets_conf.get("google_worksheet_name")
-                or DEFAULT_GOOGLE_WORKSHEET_NAME
-            ),
-            "google_service_account": normalize_google_service_account(
-                google_service_account
-            ),
-        },
-    }
-
-
-def validate_config(resolved):
-    required = {
-        "meta.token": resolved["meta"]["token"],
-        "meta.accounts": resolved["meta"]["accounts"],
-        "google_ads.developer_token": resolved["google_ads"]["developer_token"],
-        "google_ads.client_id": resolved["google_ads"]["client_id"],
-        "google_ads.client_secret": resolved["google_ads"]["client_secret"],
-        "google_ads.refresh_token": resolved["google_ads"]["refresh_token"],
-        "google_ads.customer_id": resolved["google_ads"]["customer_id"],
-        "sheet.spreadsheet_id": resolved["sheet"]["spreadsheet_id"],
-        "sheet.google_service_account": resolved["sheet"]["google_service_account"],
-    }
-
-    missing = [k for k, v in required.items() if not v]
-    if missing:
-        raise RuntimeError(f"Missing required config keys: {', '.join(missing)}")
+    try:
+        meta = config.get("meta", {})
+        pinterest = config.get("pinterest", {})
+        sheets = config.get("sheets", {})
+        sheet_id = sheets.get("spreadsheet_id") or config.get("s_id")
+        google = normalize_google_service_account(config.get("gcp_service_account") or config.get("g_creds"))
+        if not isinstance(sheet_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sheet_id) or not google:
+            raise ExportError("Invalid or missing Sheets configuration.")
+        return {
+            "meta": {"token": validate_token(meta.get("token") or config.get("m_token")),
+                     "accounts": resolve_accounts(meta, config.get("m_act_id"))},
+            "pinterest": {"token": validate_token(pinterest.get("token") or config.get("p_token")),
+                          "accounts": resolve_accounts(pinterest, config.get("p_act_id"), pinterest=True)},
+            "sheet": {"spreadsheet_id": sheet_id, "google_service_account": google},
+        }
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ExportError("Invalid APP_SECRET_JSON configuration.") from None
 
 
 def normalize_google_service_account(creds):
@@ -159,12 +241,6 @@ def normalize_google_service_account(creds):
     if fixed.get("private_key"):
         fixed["private_key"] = fixed["private_key"].replace("\\n", "\n")
     return fixed
-
-
-def normalize_customer_id(value):
-    if value is None:
-        return None
-    return str(value).strip().replace("-", "") or None
 
 
 def normalize_meta_act_id(raw_act_id):
@@ -187,8 +263,8 @@ def add_months(base_date, months):
     return date(year, month, 1)
 
 
-def get_monthly_ranges(months):
-    today_jst = datetime.now(JST).date()
+def get_monthly_ranges(months, today=None):
+    today_jst = today or RUN_STARTED.date()
     yesterday = today_jst - timedelta(days=1)
     current_month_start = date(today_jst.year, today_jst.month, 1)
 
@@ -221,182 +297,68 @@ def get_monthly_ranges(months):
     return ranges
 
 
-def iter_dates(since, until):
-    current = since
-    while current <= until:
-        yield current
-        current += timedelta(days=1)
+
+def date_serial(value):
+    return (value - SHEETS_EPOCH).days if value else ""
 
 
-def add_total_to_dict(target, key, value):
-    target[key] = target.get(key, 0) + to_int(value)
+def make_row(media, scope, month, day, account, campaign="", adset="", ad="", detail="",
+             visits="", follows="", page_visit=""):
+    return [media, scope, date_serial(month), date_serial(day), account,
+            campaign, adset, ad, detail, visits, follows, page_visit]
 
 
-def fetch_meta_rows(
-    act_id,
-    account_name,
-    token,
-    ranges_2m,
-    ranges_6m,
-    daily_since,
-    daily_until,
-):
-    normalized_act_id = normalize_meta_act_id(act_id)
-    account_label = account_name
+def meta_counts(item):
+    # Missing follow/visit metrics are sparse zero values. Validate all present values.
+    return tuple(count_value(item.get(field, 0), "Meta API") for field in META_METRICS)
+
+
+def fetch_meta_rows(act_id, account_name, token, ranges_2m, ranges_6m):
+    act_id = normalize_meta_act_id(act_id)
     rows = []
+    def fetch(period, level, increment, names=(), breakdown=None):
+        return fetch_meta_insights(act_id, token, period["since"], period["until"], level,
+                                   increment, [*names, *META_METRICS],
+                                   [breakdown] if breakdown else None)
 
-    # day：campaign levelで日別取得 → アカウント単位に合算
-    day_items = fetch_meta_insights(
-        act_id=normalized_act_id,
-        token=token,
-        since=daily_since,
-        until=daily_until,
-        level="campaign",
-        time_increment="1",
-        fields=[
-            "campaign_name",
-            "instagram_profile_visits",
-        ],
-    )
-
-    day_totals = {}
-
-    for item in day_items:
-        value = extract_instagram_profile_visits(item)
-        if value <= 0:
-            continue
-
-        day = item.get("date_start", "")
-        month = day[:7] if day else ""
-
-        key = (month, day)
-        add_total_to_dict(day_totals, key, value)
-
-    for (month, day), value in day_totals.items():
-        rows.append(make_meta_row(
-            scope="day",
-            month=month,
-            day=day,
-            account=account_label,
-            campaign="",
-            adset="",
-            ad="",
-            detail="",
-            instagram_profile_visits=value,
-        ))
-
-    # month：campaign levelで月別取得 → アカウント単位に合算
-    month_totals = {}
-
-    for month_range in ranges_6m:
-        month_items = fetch_meta_insights(
-            act_id=normalized_act_id,
-            token=token,
-            since=month_range["since"],
-            until=month_range["until"],
-            level="campaign",
-            time_increment="monthly",
-            fields=[
-                "campaign_name",
-                "instagram_profile_visits",
-            ],
-        )
-
-        for item in month_items:
-            value = extract_instagram_profile_visits(item)
-            if value <= 0:
-                continue
-
-            key = month_range["month"]
-            add_total_to_dict(month_totals, key, value)
-
-    for month, value in month_totals.items():
-        rows.append(make_meta_row(
-            scope="month",
-            month=month,
-            day="",
-            account=account_label,
-            campaign="",
-            adset="",
-            ad="",
-            detail="",
-            instagram_profile_visits=value,
-        ))
-
-    # ad：キャンペーン別×広告セット別×広告別×月別
-    for month_range in ranges_2m:
-        ad_items = fetch_meta_insights(
-            act_id=normalized_act_id,
-            token=token,
-            since=month_range["since"],
-            until=month_range["until"],
-            level="ad",
-            time_increment="monthly",
-            fields=[
-                "campaign_name",
-                "adset_name",
-                "ad_name",
-                "instagram_profile_visits",
-            ],
-        )
-
-        for item in ad_items:
-            value = extract_instagram_profile_visits(item)
-            if value <= 0:
-                continue
-
-            rows.append(make_meta_row(
-                scope="ad",
-                month=month_range["month"],
-                day="",
-                account=account_label,
-                campaign=item.get("campaign_name", ""),
-                adset=item.get("adset_name", ""),
-                ad=item.get("ad_name", ""),
-                detail="",
-                instagram_profile_visits=value,
-            ))
-
-        # campaign_gen / campaign_age / campaign_pf
-        for scope_name, breakdown_name in [
-            ("campaign_gen", "gender"),
-            ("campaign_age", "age"),
-            ("campaign_pf", "publisher_platform"),
-        ]:
-            breakdown_items = fetch_meta_insights(
-                act_id=normalized_act_id,
-                token=token,
-                since=month_range["since"],
-                until=month_range["until"],
-                level="campaign",
-                time_increment="1",
-                fields=[
-                    "campaign_name",
-                    "instagram_profile_visits",
-                ],
-                breakdowns=[breakdown_name],
-            )
-
-            for item in breakdown_items:
-                value = extract_instagram_profile_visits(item)
-                if value <= 0:
+    for period in ranges_6m:
+        items = fetch(period, "campaign", "monthly", ("campaign_name",))
+        visits, follows = (sum(x) for x in zip(*(meta_counts(item) for item in items))) if items else (0, 0)
+        if visits or follows:
+            rows.append(make_row("FB", "month", period["since"], None, account_name,
+                                 visits=visits, follows=follows))
+    for period in ranges_2m:
+        daily = {}
+        for item in fetch(period, "campaign", "1", ("campaign_name",)):
+            visits, follows = meta_counts(item)
+            day = date.fromisoformat(item["date_start"])
+            old_visits, old_follows = daily.get(day, (0, 0))
+            daily[day] = (old_visits + visits, old_follows + follows)
+        for day, (visits, follows) in daily.items():
+            if visits or follows:
+                rows.append(make_row("FB", "day", period["since"], day, account_name,
+                                     visits=visits, follows=follows))
+        for item in fetch(period, "ad", "monthly", ("campaign_name", "adset_name", "ad_name")):
+            visits, follows = meta_counts(item)
+            if visits or follows:
+                rows.append(make_row("FB", "ad", period["since"], None, account_name,
+                                     item["campaign_name"], item["adset_name"], item["ad_name"],
+                                     visits=visits, follows=follows))
+        # Keep the original daily granularity of Meta campaign breakdowns.
+        for scope, dimension in (("campaign_gen", "gender"), ("campaign_age", "age"),
+                                 ("campaign_pf", "publisher_platform")):
+            for item in fetch(period, "campaign", "1", ("campaign_name",), dimension):
+                visits, follows = meta_counts(item)
+                if not (visits or follows):
                     continue
-
-                day = item.get("date_start", "")
-                month = day[:7] if day else month_range["month"]
-
-                rows.append(make_meta_row(
-                    scope=scope_name,
-                    month=month,
-                    day=day,
-                    account=account_label,
-                    campaign=item.get("campaign_name", ""),
-                    adset="",
-                    ad="",
-                    detail=item.get(breakdown_name, ""),
-                    instagram_profile_visits=value,
-                ))
-
+                value = item[dimension]
+                if dimension == "gender":
+                    value = GENDER_MAP.get(value.casefold(), "不明")
+                elif dimension == "publisher_platform":
+                    value = PLATFORM_MAP.get(value.casefold(), "Uncategorized")
+                rows.append(make_row("FB", scope, period["since"], date.fromisoformat(item["date_start"]),
+                                     account_name, campaign=item["campaign_name"], detail=value,
+                                     visits=visits, follows=follows))
     return rows
 
 
@@ -436,7 +398,7 @@ def fetch_meta_insights(
         for row in payload["data"]:
             if not isinstance(row, dict):
                 raise ExportError("Meta API returned an invalid row.")
-            count_value(row.get("instagram_profile_visits"), "Meta API")
+            meta_counts(row)
             required_names = list(breakdowns or [])
             if level == "ad":
                 required_names.extend(("campaign_name", "adset_name", "ad_name"))
@@ -444,7 +406,7 @@ def fetch_meta_insights(
                 required_names.append("campaign_name")
             if any(not isinstance(row.get(key), str) or not row[key] for key in required_names):
                 raise ExportError("Meta API returned an incomplete dimension.")
-            if time_increment == "1":
+            if time_increment == "1" or "date_start" in row:
                 day = row.get("date_start")
                 if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
                     raise ExportError("Meta API returned an invalid date.")
@@ -457,7 +419,8 @@ def fetch_meta_insights(
         if "next" not in paging:
             return all_rows
         cursor = next_cursor(url, paging, params)
-        if cursor in seen or cursor == token:
+        reject_credential_cursor(cursor, token)
+        if cursor in seen:
             raise ExportError("Meta API returned an invalid or repeated cursor.")
         seen.add(cursor)
         params["after"] = cursor
@@ -485,32 +448,6 @@ def next_cursor(endpoint, paging, params):
     return cursor
 
 
-class ExportError(Exception):
-    """Contains only fixed operation labels and validated numeric diagnostics."""
-
-
-def request_json(label, method, url, **kwargs):
-    try:
-        response = requests.request(method, url, allow_redirects=False, **kwargs)
-    except requests.RequestException:
-        raise ExportError(f"{label} connection failed.") from None
-    status = response.status_code
-    try:
-        payload = response.json()
-    except ValueError:
-        raise ExportError(f"{label} returned invalid JSON (HTTP {status}).") from None
-    if not 200 <= status < 300 or (isinstance(payload, dict) and "error" in payload):
-        details = []
-        error = payload.get("error") if isinstance(payload, dict) else None
-        if isinstance(error, dict):
-            for key in ("code", "error_subcode"):
-                if type(error.get(key)) is int:
-                    details.append(f"{key}={error[key]}")
-        reason = ", ".join([f"HTTP {status}", *details])
-        raise ExportError(f"{label} failed ({reason}).")
-    return payload
-
-
 def count_value(value, label):
     if type(value) is int and value >= 0:
         return value
@@ -519,308 +456,177 @@ def count_value(value, label):
     raise ExportError(f"{label} returned an invalid or missing count.")
 
 
-def extract_instagram_profile_visits(item):
-    return count_value(item["instagram_profile_visits"], "Meta API")
+
+# Pinterest async CSV reports support older months and explicit zero-filled metrics.
+PINTEREST_AD_FIELDS = ["CAMPAIGN_NAME", "AD_GROUP_NAME", "PIN_PROMOTION_NAME"]
 
 
-def make_meta_row(
-    scope,
-    month,
-    day,
-    account,
-    campaign,
-    adset,
-    ad,
-    detail,
-    instagram_profile_visits,
-):
-    return [
-        "FB",
-        scope,
-        month or "",
-        day or "",
-        account or "",
-        campaign or "",
-        adset or "",
-        ad or "",
-        detail or "",
-        to_int(instagram_profile_visits),
-    ]
+def parse_report_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ]00:00:00(?:\.0{1,9})?(?:Z|\+00:00|\+0000)?)?", value):
+        raise ExportError("Pinterest API returned an invalid date.")
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        raise ExportError("Pinterest API returned an invalid date.") from None
 
 
-def fetch_google_rows(google_ads_conf, monthly_ranges, daily_since, daily_until):
-    access_token = refresh_google_ads_access_token(
-        client_id=google_ads_conf["client_id"],
-        client_secret=google_ads_conf["client_secret"],
-        refresh_token=google_ads_conf["refresh_token"],
-    )
+def download_pinterest_csv(url, token, required):
+    if not isinstance(url, str) or token in unquote(url):
+        raise ExportError("Invalid Pinterest report download URL.")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        allowed = (host.endswith(".amazonaws.com") or host.endswith(".pinterest.com")
+                   or host.endswith(".pinimg.com") or host == "storage.googleapis.com")
+        if (parts.scheme != "https" or parts.username or parts.password or parts.fragment
+                or parts.port not in (None, 443) or not allowed):
+            raise ValueError
+    except ValueError:
+        raise ExportError("Unexpected Pinterest report download host.") from None
+    # Separate session; NEVER send the OAuth token to a signed download URL.
+    with new_session() as session:
+        response = request_response(session, "Pinterest report", "GET", url, timeout=180)
+        try:
+            content = response.content.decode("utf-8-sig")
+            reader = csv.reader(io.StringIO(content), strict=True)
+            raw_header = next(reader, None)
+            if not raw_header:
+                raise ExportError("Pinterest report omitted its header.")
+            header = [name.strip().upper() for name in raw_header]
+            if len(header) != len(set(header)) or not set(required).issubset(header):
+                raise ExportError("Pinterest report omitted requested columns.")
+            if "DATE" not in header and "DAY" in header:
+                header[header.index("DAY")] = "DATE"
+            rows = []
+            for values in reader:
+                if not values:
+                    continue
+                if len(values) != len(header):
+                    raise ExportError("Pinterest report returned an invalid row.")
+                rows.append(dict(zip(header, values)))
+            return rows
+        except (UnicodeError, csv.Error):
+            raise ExportError("Pinterest report returned invalid CSV.") from None
 
+
+def fetch_pinterest_report(account_id, token, since, until, level, granularity, targeting=None):
+    endpoint = f"{PINTEREST_API}/ad_accounts/{account_id}/reports"
+    columns = [PINTEREST_METRIC]
+    if level == "PIN_PROMOTION":
+        columns += PINTEREST_AD_FIELDS
+    elif level == "CAMPAIGN_TARGETING":
+        columns += ["CAMPAIGN_NAME"]
+    headers = {"Authorization": f"Bearer {token}"}
+    body = {"start_date": since.isoformat(), "end_date": until.isoformat(),
+            "level": level, "granularity": granularity, "columns": columns,
+            "click_window_days": 7, "view_window_days": 1, "engagement_window_days": 0,
+            "conversion_report_time": "TIME_OF_CONVERSION",
+            "reporting_timezone": "AD_ACCOUNT_TIME_ZONE", "report_format": "CSV"}
+    if targeting:
+        body["targeting_types"] = [targeting]
+        body["combine_targeting_types"] = False
+    created = request_json("Pinterest API", "POST", endpoint, headers=headers, json=body, timeout=120)
+    if not isinstance(created, dict):
+        raise ExportError("Pinterest API returned an invalid report creation response.")
+    cursor = reject_credential_cursor(created.get("token"), token)
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        result = request_json("Pinterest API", "GET", endpoint, headers=headers,
+                              params={"token": cursor}, timeout=120)
+        if not isinstance(result, dict):
+            raise ExportError("Pinterest API returned an invalid report status.")
+        status = result.get("report_status")
+        if status == "FINISHED":
+            rows = download_pinterest_csv(result.get("url"), token, columns)
+            return rows
+        if status not in ("IN_PROGRESS", "PENDING", "RUNNING"):
+            raise ExportError("Pinterest report generation failed.")
+        time.sleep(5)
+    raise ExportError("Pinterest report generation timed out.")
+
+
+def pinterest_count(item):
+    # Modelled conversion totals may contain fractional values: never truncate.
+    try:
+        value = float(item[PINTEREST_METRIC])
+        if not math.isfinite(value) or value < 0:
+            raise ValueError
+        return int(value) if value.is_integer() else value
+    except (KeyError, ValueError, TypeError, OverflowError):
+        raise ExportError("Pinterest API returned an invalid page visit count.") from None
+
+
+def required_dimension(item, field):
+    value = item.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ExportError("Pinterest report returned an incomplete dimension.")
+    return value
+
+
+def targeting_value(item, target):
+    kind = item.get("TARGETING_TYPE")
+    if kind and kind.upper() != target:
+        raise ExportError("Pinterest report returned an unexpected targeting type.")
+    # CSV targeting reports may expose either TARGETING_VALUE or the named type.
+    for key in ("TARGETING_VALUE", target):
+        if key in item:
+            return required_dimension(item, key)
+    raise ExportError("Pinterest report omitted the targeting value.")
+
+
+def fetch_pinterest_rows(account_id, account_name, token, ranges_2m, ranges_6m):
     rows = []
-
-    for month_range in monthly_ranges:
-        for api_channel, output_channel in GOOGLE_CHANNELS.items():
-            query = f"""
-                SELECT
-                  campaign.id,
-                  metrics.unique_users
-                FROM campaign
-                WHERE campaign.status != 'REMOVED'
-                  AND campaign.advertising_channel_type = '{api_channel}'
-                  AND segments.date BETWEEN '{month_range["since"]:%Y-%m-%d}' AND '{month_range["until"]:%Y-%m-%d}'
-                ORDER BY campaign.id
-            """.strip()
-
-            response = google_ads_search_stream(
-                access_token=access_token,
-                developer_token=google_ads_conf["developer_token"],
-                customer_id=google_ads_conf["customer_id"],
-                login_customer_id=google_ads_conf["login_customer_id"],
-                query=query,
-                summary_row_setting="SUMMARY_ROW_WITH_RESULTS",
-            )
-
-            unique_users = get_nested(
-                response.get("summary_row"),
-                "metrics",
-                "uniqueUsers",
-                default=None,
-            )
-
-            if unique_users is None or int(unique_users) == 0:
-                continue
-
-            rows.append(make_google_row(
-                scope="channel_month",
-                month=month_range["month"],
-                day="",
-                channel=output_channel,
-                campaign="",
-                unique_users=unique_users,
-            ))
-
-    for target_day in iter_dates(daily_since, daily_until):
-        month = target_day.strftime("%Y-%m")
-
-        for api_channel, output_channel in GOOGLE_CHANNELS.items():
-            query = f"""
-                SELECT
-                  campaign.id,
-                  metrics.unique_users
-                FROM campaign
-                WHERE campaign.status != 'REMOVED'
-                  AND campaign.advertising_channel_type = '{api_channel}'
-                  AND segments.date = '{target_day:%Y-%m-%d}'
-                ORDER BY campaign.id
-            """.strip()
-
-            response = google_ads_search_stream(
-                access_token=access_token,
-                developer_token=google_ads_conf["developer_token"],
-                customer_id=google_ads_conf["customer_id"],
-                login_customer_id=google_ads_conf["login_customer_id"],
-                query=query,
-                summary_row_setting="SUMMARY_ROW_WITH_RESULTS",
-            )
-
-            unique_users = get_nested(
-                response.get("summary_row"),
-                "metrics",
-                "uniqueUsers",
-                default=None,
-            )
-
-            if unique_users is None or int(unique_users) == 0:
-                continue
-
-            rows.append(make_google_row(
-                scope="channel_day",
-                month=month,
-                day=target_day.strftime("%Y-%m-%d"),
-                channel=output_channel,
-                campaign="",
-                unique_users=unique_users,
-            ))
-
-    for month_range in monthly_ranges:
-        query = f"""
-            SELECT
-              campaign.id,
-              campaign.name,
-              campaign.advertising_channel_type,
-              metrics.unique_users
-            FROM campaign
-            WHERE campaign.status != 'REMOVED'
-              AND campaign.advertising_channel_type IN ('VIDEO', 'DISPLAY', 'DEMAND_GEN')
-              AND segments.date BETWEEN '{month_range["since"]:%Y-%m-%d}' AND '{month_range["until"]:%Y-%m-%d}'
-            ORDER BY campaign.advertising_channel_type, campaign.id
-        """.strip()
-
-        response = google_ads_search_stream(
-            access_token=access_token,
-            developer_token=google_ads_conf["developer_token"],
-            customer_id=google_ads_conf["customer_id"],
-            login_customer_id=google_ads_conf["login_customer_id"],
-            query=query,
-        )
-
-        for item in response["results"]:
-            unique_users = get_nested(item, "metrics", "uniqueUsers", default=None)
-
-            if unique_users is None or int(unique_users) == 0:
-                continue
-
-            api_channel = get_nested(
-                item,
-                "campaign",
-                "advertisingChannelType",
-                default="",
-            )
-            output_channel = GOOGLE_CHANNELS.get(api_channel, api_channel)
-
-            rows.append(make_google_row(
-                scope="campaign_month",
-                month=month_range["month"],
-                day="",
-                channel=output_channel,
-                campaign=get_nested(item, "campaign", "name", default=""),
-                unique_users=unique_users,
-            ))
-
+    def fetch(period, level, granularity, targeting=None):
+        return fetch_pinterest_report(account_id, token, period["since"], period["until"],
+                                      level, granularity, targeting)
+    for period in ranges_6m:
+        total = sum(pinterest_count(item) for item in fetch(period, "ADVERTISER", "TOTAL"))
+        if total:
+            rows.append(make_row("Pinterest", "month", period["since"], None, account_name, page_visit=total))
+    for period in ranges_2m:
+        daily = {}
+        for item in fetch(period, "ADVERTISER", "DAY"):
+            day = parse_report_day(item.get("DATE"))
+            if not period["since"] <= day <= period["until"]:
+                raise ExportError("Pinterest report returned an out-of-range date.")
+            daily[day] = daily.get(day, 0) + pinterest_count(item)
+        for day, total in daily.items():
+            if total:
+                rows.append(make_row("Pinterest", "day", period["since"], day, account_name, page_visit=total))
+        for item in fetch(period, "PIN_PROMOTION", "TOTAL"):
+            value = pinterest_count(item)
+            names = [required_dimension(item, key) for key in PINTEREST_AD_FIELDS]
+            if value:
+                rows.append(make_row("Pinterest", "ad", period["since"], None, account_name, *names, page_visit=value))
+        for scope, target in (("campaign_gen", "GENDER"), ("campaign_age", "AGE_BUCKET")):
+            for item in fetch(period, "CAMPAIGN_TARGETING", "TOTAL", target):
+                value = pinterest_count(item)
+                name = required_dimension(item, "CAMPAIGN_NAME")
+                detail = targeting_value(item, target)
+                if value:
+                    rows.append(make_row("Pinterest", scope, period["since"], None, account_name,
+                                         campaign=name, detail=detail, page_visit=value))
     return rows
 
 
-def make_google_row(scope, month, day, channel, campaign, unique_users):
-    return [
-        channel or "",
-        scope,
-        month or "",
-        day or "",
-        channel or "",
-        campaign or "",
-        int(unique_users),
-    ]
-
-
-def refresh_google_ads_access_token(client_id, client_secret, refresh_token):
-    payload = request_json(
-        "Google OAuth", "POST", "https://oauth2.googleapis.com/token",
-        data={
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        },
-        timeout=120,
-    )
-
-    access_token = payload.get("access_token") if isinstance(payload, dict) else None
-    if not isinstance(access_token, str) or not access_token.strip():
-        raise ExportError("Google OAuth returned an invalid access token.")
-
-
-    print("Google Ads OAuth token refreshed successfully")
-    return access_token
-
-
-def validate_google_reach(row, section):
-    if not isinstance(row, dict):
-        raise ExportError(f"Google Ads API returned an invalid {section} row.")
-    metrics = row.get("metrics", {})
-    if not isinstance(metrics, dict):
-        raise ExportError(f"Google Ads API returned invalid {section} metrics.")
-    # Google can omit reach below privacy or quality thresholds. The report
-    # excludes rows without reported reach, as it does rows with explicit zero.
-    if "uniqueUsers" in metrics:
-        count_value(metrics["uniqueUsers"], f"Google Ads API {section} uniqueUsers")
-
-
-def google_ads_search_stream(
-    access_token,
-    developer_token,
-    customer_id,
-    login_customer_id,
-    query,
-    summary_row_setting=None,
-):
-    url = (
-        f"https://googleads.googleapis.com/{GOOGLE_ADS_API_VERSION}/customers/"
-        f"{customer_id}/googleAds:searchStream"
-    )
-
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "developer-token": developer_token,
-        "Content-Type": "application/json",
-    }
-
-    if login_customer_id:
-        headers["login-customer-id"] = login_customer_id
-
-    body = {"query": query}
-
-    if summary_row_setting:
-        body["summaryRowSetting"] = summary_row_setting
-
-    payload = request_json("Google Ads API", "POST", url, headers=headers, json=body, timeout=120)
-    if not isinstance(payload, list):
-        raise ExportError("Google Ads API returned an invalid stream.")
-    all_rows = []
-    summary_row = None
-    for chunk in payload:
-        if not isinstance(chunk, dict) or "error" in chunk:
-            raise ExportError("Google Ads API returned an invalid stream chunk.")
-        if "results" not in chunk and "summaryRow" not in chunk:
-            # The API may return just the requested field mask for a zero-result stream.
-            mask = chunk.get("fieldMask")
-            if not isinstance(mask, str) or not {"metrics.uniqueUsers", "metrics.unique_users"}.intersection(mask.split(",")):
-                raise ExportError("Google Ads API returned an incomplete stream.")
-        results = chunk.get("results", [])
-        if not isinstance(results, list):
-            raise ExportError("Google Ads API returned invalid results.")
-        for row in results:
-            validate_google_reach(row, "campaign")
-            if not summary_row_setting:
-                name = get_nested(row, "campaign", "name")
-                channel = get_nested(row, "campaign", "advertisingChannelType")
-                if not isinstance(name, str) or not name or not isinstance(channel, str) or channel not in GOOGLE_CHANNELS:
-                    raise ExportError("Google Ads API returned an incomplete campaign.")
-        all_rows.extend(results)
-        if "summaryRow" in chunk:
-            if summary_row is not None:
-                raise ExportError("Google Ads API returned duplicate summary rows.")
-            summary_row = chunk["summaryRow"]
-            validate_google_reach(summary_row, "summary")
-    if summary_row_setting and all_rows and summary_row is None:
-        raise ExportError("Google Ads API returned no summary for nonempty results.")
-
-
-    return {
-        "results": all_rows,
-        "summary_row": summary_row,
-    }
-
-
 def connect_spreadsheet(sheet_id, google_creds_dict):
-    scope = [
-        "https://spreadsheets.google.com/feeds",
-        "https://www.googleapis.com/auth/drive",
-    ]
-
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(
-        google_creds_dict,
-        scope,
-    )
-
-    client = gspread.authorize(creds)
-    spreadsheet = client.open_by_key(sheet_id)
-
-    print("Google Sheets connected successfully")
+    try:
+        creds = Credentials.from_service_account_info(
+            google_creds_dict, scopes=["https://spreadsheets.google.com/feeds",
+                                       "https://www.googleapis.com/auth/drive"])
+        class SafeAuthorizedSession(AuthorizedSession):
+            def request(self, method, url, *args, **kwargs):
+                kwargs["allow_redirects"] = False
+                return super().request(method, url, *args, **kwargs)
+        session = SafeAuthorizedSession(creds, auth_request=Request(session=new_session()))
+        session.trust_env = False
+        spreadsheet = gspread.authorize(creds, session=session).open_by_key(sheet_id)
+    except Exception:
+        raise ExportError("Google Sheets connection failed.") from None
+    report("Google Sheets connected successfully")
     return spreadsheet
 
 
-META_HEADER = ["media", "scope", "month", "day", "account", "campaign", "ad_set",
-               "ad", "detail", "instagram_profile_visits"]
-GOOGLE_HEADER = ["media", "scope", "month", "day", "channel", "campaign", "unique users"]
 LOCK_NAME = "sanyo_export_lock_v1"
 LOCK_PREFIX = "_sanyo_export_"
 LEASE_SECONDS = 3 * 60 * 60
@@ -891,40 +697,84 @@ def export_lock(book):
             book.batch_update({"requests": remove_lock(owner)})
         except Exception:
             if active_lock(book) == owner:
-                print("Sheets lock release unconfirmed. The lease expires automatically.", file=sys.stderr)
+                report("Sheets lock release unconfirmed. The lease expires automatically.")
+
 
 
 def publish_reports(book, owner, reports):
+    # Preserve the existing lease and unique publication marker, with one atomic
+    # batch for both dates, tab creation, growth, typed cells and date formatting.
     marker_range = f"'{owner[2]}'!A1"
-    writes = [{"range": marker_range, "values": [["PUBLISHED"]]}]
-    growth = []
+    guard = {"updateNamedRange": {"namedRange": {"namedRangeId": owner[0], "name": LOCK_NAME},
+                                  "fields": "name"}}
+    ops = [guard]
+    metadata = book.fetch_sheet_metadata(params={
+        "fields": "sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))"
+    })
+    sheets = {s["properties"]["title"]: s["properties"] for s in metadata["sheets"]}
+    used_ids = {p["sheetId"] for p in sheets.values()}
     targets = set()
     for title, header, rows in reports:
-        sheet = book.worksheet(title)
-        if sheet.id in targets or sheet.id == owner[1]:
-            raise ExportError("Sheets report destinations must be distinct.")
-        targets.add(sheet.id)
-        tab = "'" + title.replace("'", "''") + "'"
+        if not re.fullmatch(r"[0-9]{6}", title):
+            raise ExportError("Invalid Sheets report destination.")
         width = len(header)
-        last_column = chr(ord("A") + min(width, sheet.col_count) - 1)
-        previous = book.values_get(f"{tab}!A:{last_column}", params={"valueRenderOption": "FORMULA"})
         values = [header, *rows]
-        # An empty string removes the old cell value under USER_ENTERED.
-        values.extend([[""] * width for _ in range(len(previous.get("values", [])) - len(values))])
-        writes.append({"range": f"{tab}!A1", "values": values})
-        for dimension, needed, available in (("ROWS", len(values), sheet.row_count),
-                                              ("COLUMNS", width, sheet.col_count)):
-            if needed > available:
-                growth.append({"appendDimension": {"sheetId": sheet.id, "dimension": dimension,
-                                                   "length": needed - available}})
-    if growth:
-        # The no-op ID-based update fences capacity changes after a lease takeover.
-        guard = {"updateNamedRange": {"namedRange": {"namedRangeId": owner[0], "name": LOCK_NAME},
-                                      "fields": "name"}}
-        book.batch_update({"requests": [guard, *growth]})
+        props = sheets.get(title)
+        if props is None:
+            sheet_id = 1 + uuid.uuid4().int % 2147483646
+            while sheet_id in used_ids:
+                sheet_id = 1 + uuid.uuid4().int % 2147483646
+            used_ids.add(sheet_id)
+            height = len(values)
+            ops.append({"addSheet": {"properties": {"sheetId": sheet_id, "title": title,
+                       "gridProperties": {"rowCount": max(1000, height), "columnCount": width}}}})
+        else:
+            sheet_id = props["sheetId"]
+            grid = props["gridProperties"]
+            old_width = min(width, grid["columnCount"])
+            last_column = chr(ord("A") + old_width - 1)
+            previous = book.values_get(f"'{title}'!A:{last_column}",
+                                       params={"valueRenderOption": "FORMULA"}).get("values", [])
+            # Never clear an unrelated worksheet or formulas in the report area.
+            if previous:
+                if previous[0] != header[:old_width]:
+                    raise ExportError("Sheets output overlaps existing non-report data.")
+                for old in previous[1:]:
+                    if not any(v != "" for v in old):
+                        continue
+                    if (len(old) < 2 or old[0] not in ("FB", "Pinterest")
+                            or old[1] not in ("month", "day", "ad", "campaign_gen", "campaign_age", "campaign_pf")):
+                        raise ExportError("Sheets output overlaps existing non-report data.")
+            height = max(len(values), len(previous))
+            for dim, needed, available in (("ROWS", height, grid["rowCount"]),
+                                           ("COLUMNS", width, grid["columnCount"])):
+                if needed > available:
+                    ops.append({"appendDimension": {"sheetId": sheet_id, "dimension": dim,
+                                                    "length": needed - available}})
+        if sheet_id in targets or sheet_id == owner[1]:
+            raise ExportError("Sheets report destinations must be distinct.")
+        targets.add(sheet_id)
+        cells = []
+        for row in values:
+            cells.append({"values": [
+                {} if value == "" else {"userEnteredValue": {
+                    "numberValue" if type(value) in (int, float) else "stringValue": value}}
+                for value in row]})
+        ops.append({"updateCells": {
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": height,
+                      "startColumnIndex": 0, "endColumnIndex": width},
+            "rows": cells, "fields": "userEnteredValue"}})
+        if len(values) > 1:
+            ops.append({"repeatCell": {
+                "range": {"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": len(values),
+                          "startColumnIndex": 2, "endColumnIndex": 4},
+                "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy-mm-dd"}}},
+                "fields": "userEnteredFormat.numberFormat"}})
+    ops.append({"updateCells": {"start": {"sheetId": owner[1], "rowIndex": 0, "columnIndex": 0},
+                                 "rows": [{"values": [{"userEnteredValue": {"stringValue": "PUBLISHED"}}]}],
+                                 "fields": "userEnteredValue"}})
     try:
-        # The unique marker tab disappears on takeover, invalidating the whole batch.
-        book.values_batch_update({"valueInputOption": "USER_ENTERED", "data": writes})
+        book.batch_update({"requests": ops})
     except Exception:
         try:
             marker = book.values_get(marker_range).get("values")
@@ -934,84 +784,20 @@ def publish_reports(book, owner, reports):
             raise ExportError("Sheets publication was not confirmed.") from None
 
 
-def sort_meta_rows(rows):
-    scope_order = {
-        "day": 0,
-        "month": 1,
-        "ad": 2,
-        "campaign_gen": 3,
-        "campaign_age": 4,
-        "campaign_pf": 5,
-    }
-
-    def sort_key(row):
-        _media, scope, month, day, account, campaign, adset, ad, detail, _value = row
-        date_value = day or month or ""
-        date_num = int(date_value.replace("-", "")) if date_value else 0
-
-        return (
-            scope_order.get(scope, 999),
-            -date_num,
-            account,
-            campaign,
-            adset,
-            ad,
-            detail,
-        )
-
-    return sorted(rows, key=sort_key)
-
-
-def sort_google_rows(rows):
-    scope_order = {
-        "channel_month": 0,
-        "channel_day": 1,
-        "campaign_month": 2,
-    }
-
-    def sort_key(row):
-        media, scope, month, day, channel, campaign, _value = row
-        date_value = day or month or ""
-        date_num = int(date_value.replace("-", "")) if date_value else 0
-
-        return (
-            scope_order.get(scope, 999),
-            -date_num,
-            media,
-            channel,
-            campaign,
-        )
-
-    return sorted(rows, key=sort_key)
-
-
-def get_nested(data, *keys, default=""):
-    current = data
-
-    for key in keys:
-        if not isinstance(current, dict):
-            return default
-
-        current = current.get(key)
-
-        if current is None:
-            return default
-
-    return current
-
-
-def to_int(value):
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
+def sort_rows(rows):
+    order = {"day": 0, "month": 1, "ad": 2, "campaign_gen": 3, "campaign_age": 4, "campaign_pf": 5}
+    return sorted(rows, key=lambda row: (row[0], order.get(row[1], 999),
+                                          -(row[3] or row[2]), *row[4:9]))
 
 
 if __name__ == "__main__":
-    logging.disable(logging.CRITICAL)
     try:
+        suppress_output()
         main()
     except ExportError as error:
-        sys.exit(str(error))
+        report(str(error))
+        sys.exit(1)
     except Exception:
-        sys.exit("Export failed. Check configuration, response format or Sheets access.")
+        report("Export failed. Check configuration, response format or Sheets access.")
+        sys.exit(1)
+    sys.exit(0)
