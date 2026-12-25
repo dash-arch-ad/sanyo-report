@@ -166,10 +166,14 @@ def split_reports(rows, targets):
     reports = []
     for period in targets:
         month = period["since"]
-        lower = date_serial(add_months(month, -5))
+        lower_6m = date_serial(add_months(month, -5))
+        lower_2m = date_serial(add_months(month, -1))
         upper = date_serial(month)
         selected = [row for row in rows
-                    if (lower <= row[2] <= upper if row[1] in ("month", "campaign_gen", "campaign_age", "campaign_pf")
+                    if (lower_6m <= row[2] <= upper
+                        if row[1] in ("month", "month_cp_gen", "month_cp_age", "month_cp_pf")
+                        else lower_2m <= row[2] <= upper
+                        if row[1] in ("day_cp_gen", "day_cp_age", "day_cp_pf")
                         else row[2] == upper)]
         reports.append((month.strftime("%Y%m"), HEADER, sort_rows(selected)))
     return reports
@@ -344,22 +348,27 @@ def fetch_meta_rows(act_id, account_name, token, ranges_2m, ranges_6m):
                 rows.append(make_row("FB", "ad", period["since"], None, account_name,
                                      item["campaign_name"], item["adset_name"], item["ad_name"],
                                      visits=visits, follows=follows))
-    # Use the same historical range as month; preserve daily breakdown granularity.
-    for period in ranges_6m:
-        for scope, dimension in (("campaign_gen", "gender"), ("campaign_age", "age"),
-                                 ("campaign_pf", "publisher_platform")):
-            for item in fetch(period, "campaign", "1", ("campaign_name",), dimension):
-                visits, follows = meta_counts(item)
-                if not (visits or follows):
-                    continue
-                value = item[dimension]
-                if dimension == "gender":
-                    value = GENDER_MAP.get(value.casefold(), "不明")
-                elif dimension == "publisher_platform":
-                    value = PLATFORM_MAP.get(value.casefold(), "Uncategorized")
-                rows.append(make_row("FB", scope, period["since"], date.fromisoformat(item["date_start"]),
-                                     account_name, campaign=item["campaign_name"], detail=value,
-                                     visits=visits, follows=follows))
+    # Two destination months require seven unique monthly-summary months
+    # and three unique daily-breakdown months.
+    for prefix, periods, increment in (("month", ranges_6m, "monthly"),
+                                       ("day", ranges_6m[-3:], "1")):
+        for period in periods:
+            for suffix, dimension in (("gen", "gender"), ("age", "age"),
+                                      ("pf", "publisher_platform")):
+                scope = f"{prefix}_cp_{suffix}"
+                for item in fetch(period, "campaign", increment, ("campaign_name",), dimension):
+                    visits, follows = meta_counts(item)
+                    if not (visits or follows):
+                        continue
+                    value = item[dimension]
+                    if dimension == "gender":
+                        value = GENDER_MAP.get(value.casefold(), "不明")
+                    elif dimension == "publisher_platform":
+                        value = PLATFORM_MAP.get(value.casefold(), "Uncategorized")
+                    day = date.fromisoformat(item["date_start"]) if prefix == "day" else None
+                    rows.append(make_row("FB", scope, period["since"], day,
+                                         account_name, campaign=item["campaign_name"], detail=value,
+                                         visits=visits, follows=follows))
     return rows
 
 
@@ -592,7 +601,10 @@ def fetch_pinterest_report(account_id, token, since, until, level, granularity, 
         scope = "ad"
     elif level == "CAMPAIGN_TARGETING":
         columns += PINTEREST_CAMPAIGN_FIELDS
-        scope = {"GENDER": "campaign_gen", "AGE_BUCKET": "campaign_age"}.get(targeting)
+        scope = {("TOTAL", "GENDER"): "month_cp_gen",
+                 ("TOTAL", "AGE_BUCKET"): "month_cp_age",
+                 ("DAY", "GENDER"): "day_cp_gen",
+                 ("DAY", "AGE_BUCKET"): "day_cp_age"}.get((granularity, targeting))
         if scope is None:
             raise ExportError("Invalid Pinterest targeting type.")
     elif level == "CAMPAIGN":
@@ -696,20 +708,24 @@ def fetch_pinterest_rows(account_id, account_name, token, ranges_2m, ranges_6m):
             names = [required_dimension(item, key) for key in PINTEREST_AD_FIELDS]
             if value:
                 rows.append(make_row("Pinterest", "ad", period["since"], None, account_name, *names, page_visit=value))
-    # Use the month history for campaign demographics.
-    for period in ranges_6m:
-        for scope, target in (("campaign_gen", "GENDER"), ("campaign_age", "AGE_BUCKET")):
-            for item in fetch(period, "CAMPAIGN_TARGETING", "TOTAL", target):
-                value = pinterest_count(item)
-                name = required_dimension(item, "CAMPAIGN_NAME")
-                detail = targeting_value(item, target)
-                if target == "GENDER":
-                    detail = GENDER_MAP.get(detail.strip().casefold(), "不明")
-                elif target == "AGE_BUCKET" and detail.strip().casefold() == "others":
-                    detail = "Unknown"
-                if value:
-                    rows.append(make_row("Pinterest", scope, period["since"], None, account_name,
-                                         campaign=name, detail=detail, page_visit=value))
+    # Separate monthly totals from daily targeting reports.
+    for prefix, periods, granularity in (("month", ranges_6m, "TOTAL"),
+                                         ("day", ranges_6m[-3:], "DAY")):
+        for period in periods:
+            for suffix, target in (("gen", "GENDER"), ("age", "AGE_BUCKET")):
+                scope = f"{prefix}_cp_{suffix}"
+                for item in fetch(period, "CAMPAIGN_TARGETING", granularity, target):
+                    value = pinterest_count(item)
+                    name = required_dimension(item, "CAMPAIGN_NAME")
+                    detail = targeting_value(item, target)
+                    if target == "GENDER":
+                        detail = GENDER_MAP.get(detail.strip().casefold(), "不明")
+                    elif target == "AGE_BUCKET" and detail.strip().casefold() == "others":
+                        detail = "Unknown"
+                    day = parse_report_day(item.get("DATE")) if prefix == "day" else None
+                    if value:
+                        rows.append(make_row("Pinterest", scope, period["since"], day, account_name,
+                                             campaign=name, detail=detail, page_visit=value))
     return rows
 
 
@@ -850,7 +866,9 @@ def publish_reports(book, owner, reports):
                     if not any(v != "" for v in old):
                         continue
                     if (len(old) < 2 or old[0] not in ("FB", "Pinterest")
-                            or old[1] not in ("month", "day", "ad", "campaign_gen", "campaign_age", "campaign_pf")):
+                            or old[1] not in ("month", "day", "ad", "campaign_gen", "campaign_age", "campaign_pf",
+                                               "month_cp_gen", "month_cp_age", "month_cp_pf",
+                                               "day_cp_gen", "day_cp_age", "day_cp_pf")):
                         raise ExportError("Sheets output overlaps existing non-report data.")
             height = max(len(values), len(previous))
             for dim, needed, available in (("ROWS", height, grid["rowCount"]),
@@ -897,7 +915,9 @@ def publish_reports(book, owner, reports):
 
 
 def sort_rows(rows):
-    order = {"day": 0, "month": 1, "ad": 2, "campaign_gen": 3, "campaign_age": 4, "campaign_pf": 5}
+    order = {"day": 0, "month": 1, "ad": 2,
+             "month_cp_gen": 3, "month_cp_age": 4, "month_cp_pf": 5,
+             "day_cp_gen": 6, "day_cp_age": 7, "day_cp_pf": 8}
     return sorted(rows, key=lambda row: (row[0], order.get(row[1], 999),
                                           -(row[3] or row[2]), *row[4:9]))
 
