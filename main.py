@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
-import csv
 import http.client
-import io
 import json
 import logging
 import math
@@ -457,8 +455,12 @@ def count_value(value, label):
 
 
 
-# Pinterest async CSV reports support older months and explicit zero-filled metrics.
+# Pinterest async JSON reports: same format and campaign/ad levels as the
+# working reference. TOTAL_IMPRESSION is only a sparse-response check;
+# the sole exported Pinterest metric remains TOTAL_PAGE_VISIT.
 PINTEREST_AD_FIELDS = ["CAMPAIGN_NAME", "AD_GROUP_NAME", "PIN_PROMOTION_NAME"]
+PINTEREST_CAMPAIGN_FIELDS = ["CAMPAIGN_ID", "CAMPAIGN_NAME"]
+PINTEREST_CHECK_METRIC = "TOTAL_IMPRESSION"
 
 
 def parse_report_day(value):
@@ -470,7 +472,93 @@ def parse_report_day(value):
         raise ExportError("Pinterest API returned an invalid date.") from None
 
 
-def download_pinterest_csv(url, token, required):
+def normalize_pinterest_report(payload, level, granularity, since, until, targeting=None):
+    # JSON downloads may be a row array, or keyed by numeric entity ID or
+    # calendar date (as in the working reference). Never log remote contents.
+    normalized_rows = []
+    seen = set()
+
+    def append(raw, entity=None, envelope_day=None):
+        if not isinstance(raw, dict) or any(not isinstance(k, str) for k in raw):
+            raise ExportError("Pinterest report returned an invalid row.")
+        row = {key.strip().upper(): value for key, value in raw.items()}
+        if len(row) != len(raw):
+            raise ExportError("Pinterest report returned duplicate columns.")
+        if level in ("CAMPAIGN", "CAMPAIGN_TARGETING"):
+            campaign = str(row.get("CAMPAIGN_ID", entity or ""))
+            if not re.fullmatch(r"[0-9]{1,18}", campaign) or (entity is not None and campaign != entity):
+                raise ExportError("Pinterest report returned an invalid campaign ID.")
+            row["CAMPAIGN_ID"] = campaign
+            required_dimension(row, "CAMPAIGN_NAME")
+            identifier = campaign
+        else:
+            for field in PINTEREST_AD_FIELDS:
+                required_dimension(row, field)
+            ids = [str(row[k]) for k in ("PIN_PROMOTION_ID", "AD_ID") if k in row]
+            if any(not re.fullmatch(r"[0-9]{1,18}", v) for v in ids):
+                raise ExportError("Pinterest report returned an invalid ad ID.")
+            if entity is not None and any(v != entity for v in ids):
+                raise ExportError("Pinterest report returned inconsistent ad IDs.")
+            if len(set(ids)) > 1:
+                raise ExportError("Pinterest report returned inconsistent ad IDs.")
+            identifier = entity or (ids[0] if ids else None)
+
+        day = None
+        if granularity == "DAY":
+            dates = [parse_report_day(row[k]) for k in ("DATE", "DAY") if k in row]
+            day = envelope_day or (dates[0] if dates else None)
+            if day is None or any(d != day for d in dates) or not since <= day <= until:
+                raise ExportError("Pinterest report returned an invalid or out-of-range date.")
+            row["DATE"] = day.isoformat()
+
+        detail = targeting_value(row, targeting) if targeting else None
+        if identifier is not None:
+            key = (identifier, day, detail)
+            if key in seen:
+                raise ExportError("Pinterest report returned a duplicate entity row.")
+            seen.add(key)
+
+        # JSON reports omit zero-valued metrics. Only infer zero if the other
+        # explicitly requested metric confirms that this is an analytics row.
+        if PINTEREST_METRIC not in row and PINTEREST_CHECK_METRIC not in row:
+            raise ExportError("Pinterest report omitted requested metrics.")
+        if PINTEREST_CHECK_METRIC in row:
+            pinterest_numeric(row[PINTEREST_CHECK_METRIC])
+        if PINTEREST_METRIC not in row:
+            row[PINTEREST_METRIC] = 0
+        pinterest_count(row)
+        normalized_rows.append(row)
+
+    if isinstance(payload, dict) and set(payload) in ({"data"}, {"rows"}):
+        payload = next(iter(payload.values()))
+    if isinstance(payload, list):
+        for raw in payload:
+            append(raw)
+        return normalized_rows
+    if not isinstance(payload, dict):
+        raise ExportError("Pinterest report returned an unexpected JSON structure.")
+    for key, value in payload.items():
+        if not isinstance(key, str):
+            raise ExportError("Pinterest report returned an unexpected key.")
+        entity, day = None, None
+        if re.fullmatch(r"[0-9]{1,18}", key):
+            entity = key
+        elif granularity == "DAY":
+            day = parse_report_day(key)
+            if not since <= day <= until:
+                raise ExportError("Pinterest report returned an out-of-range date.")
+        else:
+            raise ExportError("Pinterest report returned an unexpected JSON structure.")
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, list) or not value:
+            raise ExportError("Pinterest report returned invalid grouped rows.")
+        for raw in value:
+            append(raw, entity, day)
+    return normalized_rows
+
+
+def download_pinterest_json(url, token, level, granularity, since, until, targeting=None):
     if not isinstance(url, str) or token in unquote(url):
         raise ExportError("Invalid Pinterest report download URL.")
     try:
@@ -487,57 +575,55 @@ def download_pinterest_csv(url, token, required):
     with new_session() as session:
         response = request_response(session, "Pinterest report", "GET", url, timeout=180)
         try:
-            content = response.content.decode("utf-8-sig")
-            reader = csv.reader(io.StringIO(content), strict=True)
-            raw_header = next(reader, None)
-            if not raw_header:
-                raise ExportError("Pinterest report omitted its header.")
-            header = [name.strip().upper() for name in raw_header]
-            if len(header) != len(set(header)) or not set(required).issubset(header):
-                raise ExportError("Pinterest report omitted requested columns.")
-            if "DATE" not in header and "DAY" in header:
-                header[header.index("DAY")] = "DATE"
-            rows = []
-            for values in reader:
-                if not values:
-                    continue
-                if len(values) != len(header):
-                    raise ExportError("Pinterest report returned an invalid row.")
-                rows.append(dict(zip(header, values)))
-            return rows
-        except (UnicodeError, csv.Error):
-            raise ExportError("Pinterest report returned invalid CSV.") from None
+            payload = response.json()
+        except ValueError:
+            raise ExportError("Pinterest report returned invalid JSON.") from None
+    return normalize_pinterest_report(payload, level, granularity, since, until, targeting)
 
 
 def fetch_pinterest_report(account_id, token, since, until, level, granularity, targeting=None):
     endpoint = f"{PINTEREST_API}/ad_accounts/{account_id}/reports"
-    columns = [PINTEREST_METRIC]
+    columns = [PINTEREST_METRIC, PINTEREST_CHECK_METRIC]
     if level == "PIN_PROMOTION":
         columns += PINTEREST_AD_FIELDS
+        scope = "ad"
     elif level == "CAMPAIGN_TARGETING":
-        columns += ["CAMPAIGN_NAME"]
+        columns += PINTEREST_CAMPAIGN_FIELDS
+        scope = {"GENDER": "campaign_gen", "AGE_BUCKET": "campaign_age"}.get(targeting)
+        if scope is None:
+            raise ExportError("Invalid Pinterest targeting type.")
+    elif level == "CAMPAIGN":
+        columns += PINTEREST_CAMPAIGN_FIELDS
+        scope = "day" if granularity == "DAY" else "month"
+    else:
+        raise ExportError("Invalid Pinterest report level.")
     headers = {"Authorization": f"Bearer {token}"}
     body = {"start_date": since.isoformat(), "end_date": until.isoformat(),
             "level": level, "granularity": granularity, "columns": columns,
-            "click_window_days": 7, "view_window_days": 1,
+            "click_window_days": 7, "view_window_days": 1, "engagement_window_days": 0,
             "conversion_report_time": "TIME_OF_CONVERSION",
-            "reporting_timezone": "AD_ACCOUNT_TIME_ZONE", "report_format": "CSV"}
+            "reporting_timezone": "PINTEREST_TIME_ZONE", "report_format": "JSON"}
     if targeting:
         body["targeting_types"] = [targeting]
-        body["combine_targeting_types"] = False
-    created = request_json("Pinterest API", "POST", endpoint, headers=headers, json=body, timeout=120)
+    # The fixed scope label identifies the failing stage without exposing
+    # account IDs, authorization, request or response payloads.
+    report(f"Pinterest {scope} report: requesting.")
+    created = request_json(f"Pinterest {scope} report creation", "POST", endpoint,
+                           headers=headers, json=body, timeout=120)
     if not isinstance(created, dict):
         raise ExportError("Pinterest API returned an invalid report creation response.")
     cursor = reject_credential_cursor(created.get("token"), token)
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        result = request_json("Pinterest API", "GET", endpoint, headers=headers,
-                              params={"token": cursor}, timeout=120)
+        result = request_json(f"Pinterest {scope} report status", "GET", endpoint,
+                              headers=headers, params={"token": cursor}, timeout=120)
         if not isinstance(result, dict):
             raise ExportError("Pinterest API returned an invalid report status.")
         status = result.get("report_status")
         if status == "FINISHED":
-            rows = download_pinterest_csv(result.get("url"), token, columns)
+            rows = download_pinterest_json(result.get("url"), token, level,
+                                           granularity, since, until, targeting)
+            report(f"Pinterest {scope} report retrieved.")
             return rows
         if status not in ("IN_PROGRESS", "PENDING", "RUNNING"):
             raise ExportError("Pinterest report generation failed.")
@@ -545,15 +631,23 @@ def fetch_pinterest_report(account_id, token, since, until, level, granularity, 
     raise ExportError("Pinterest report generation timed out.")
 
 
-def pinterest_count(item):
+def pinterest_numeric(raw):
     # Modelled conversion totals may contain fractional values: never truncate.
     try:
-        value = float(item[PINTEREST_METRIC])
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise ValueError
+        value = float(raw)
         if not math.isfinite(value) or value < 0:
             raise ValueError
         return int(value) if value.is_integer() else value
-    except (KeyError, ValueError, TypeError, OverflowError):
-        raise ExportError("Pinterest API returned an invalid page visit count.") from None
+    except (ValueError, TypeError, OverflowError):
+        raise ExportError("Pinterest API returned an invalid metric count.") from None
+
+
+def pinterest_count(item):
+    if PINTEREST_METRIC not in item:
+        raise ExportError("Pinterest report omitted the page visit count.")
+    return pinterest_numeric(item[PINTEREST_METRIC])
 
 
 def required_dimension(item, field):
@@ -565,9 +659,8 @@ def required_dimension(item, field):
 
 def targeting_value(item, target):
     kind = item.get("TARGETING_TYPE")
-    if kind and kind.upper() != target:
+    if kind is not None and (not isinstance(kind, str) or kind.upper() != target):
         raise ExportError("Pinterest report returned an unexpected targeting type.")
-    # CSV targeting reports may expose either TARGETING_VALUE or the named type.
     for key in ("TARGETING_VALUE", target):
         if key in item:
             return required_dimension(item, key)
@@ -579,13 +672,15 @@ def fetch_pinterest_rows(account_id, account_name, token, ranges_2m, ranges_6m):
     def fetch(period, level, granularity, targeting=None):
         return fetch_pinterest_report(account_id, token, period["since"], period["until"],
                                       level, granularity, targeting)
+    # Match the successful code by fetching campaign-level data, but combine
+    # across campaigns to preserve the requested account-level output grain.
     for period in ranges_6m:
-        total = sum(pinterest_count(item) for item in fetch(period, "ADVERTISER", "TOTAL"))
+        total = sum(pinterest_count(item) for item in fetch(period, "CAMPAIGN", "TOTAL"))
         if total:
             rows.append(make_row("Pinterest", "month", period["since"], None, account_name, page_visit=total))
     for period in ranges_2m:
         daily = {}
-        for item in fetch(period, "ADVERTISER", "DAY"):
+        for item in fetch(period, "CAMPAIGN", "DAY"):
             day = parse_report_day(item.get("DATE"))
             if not period["since"] <= day <= period["until"]:
                 raise ExportError("Pinterest report returned an out-of-range date.")
