@@ -519,7 +519,7 @@ def fetch_pinterest_report(account_id, token, since, until, level, granularity, 
     headers = {"Authorization": f"Bearer {token}"}
     body = {"start_date": since.isoformat(), "end_date": until.isoformat(),
             "level": level, "granularity": granularity, "columns": columns,
-            "click_window_days": 7, "view_window_days": 1, "engagement_window_days": 0,
+            "click_window_days": 7, "view_window_days": 1,
             "conversion_report_time": "TIME_OF_CONVERSION",
             "reporting_timezone": "AD_ACCOUNT_TIME_ZONE", "report_format": "CSV"}
     if targeting:
