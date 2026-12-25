@@ -698,6 +698,10 @@ def fetch_pinterest_rows(account_id, account_name, token, ranges_2m, ranges_6m):
                 value = pinterest_count(item)
                 name = required_dimension(item, "CAMPAIGN_NAME")
                 detail = targeting_value(item, target)
+                if target == "GENDER":
+                    detail = GENDER_MAP.get(detail.strip().casefold(), "不明")
+                elif target == "AGE_BUCKET" and detail.strip().casefold() == "others":
+                    detail = "Unknown"
                 if value:
                     rows.append(make_row("Pinterest", scope, period["since"], None, account_name,
                                          campaign=name, detail=detail, page_visit=value))
