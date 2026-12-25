@@ -24,9 +24,10 @@ JST = ZoneInfo("Asia/Tokyo")
 RUN_STARTED = datetime.now(JST)
 SHEETS_EPOCH = date(1899, 12, 30)
 META_METRICS = ["instagram_profile_visits", "instagram_profile_follow"]
-PINTEREST_METRIC = "TOTAL_PAGE_VISIT"
+PINTEREST_METRIC = "TOTAL_CLICK_PAGE_VISIT"
+PINTEREST_HEADER_NOTE = "Pinterest\n合計クリックスルーコンバージョン数（ページ訪問）"
 HEADER = ["media", "scope", "month", "day", "account", "campaign", "ad_set",
-          "ad", "detail", *META_METRICS, "TOTAL_PAGE_VISIT"]
+          "ad", "detail", *META_METRICS, "LPV"]
 GENDER_MAP = {"male": "男性", "female": "女性", "unknown": "不明"}
 PLATFORM_MAP = {"instagram": "Instagram", "facebook": "Facebook",
                 "audience_network": "Audience Network", "threads": "Threads",
@@ -168,7 +169,8 @@ def split_reports(rows, targets):
         lower = date_serial(add_months(month, -5))
         upper = date_serial(month)
         selected = [row for row in rows
-                    if (lower <= row[2] <= upper if row[1] == "month" else row[2] == upper)]
+                    if (lower <= row[2] <= upper if row[1] in ("month", "campaign_gen", "campaign_age", "campaign_pf")
+                        else row[2] == upper)]
         reports.append((month.strftime("%Y%m"), HEADER, sort_rows(selected)))
     return reports
 
@@ -342,7 +344,8 @@ def fetch_meta_rows(act_id, account_name, token, ranges_2m, ranges_6m):
                 rows.append(make_row("FB", "ad", period["since"], None, account_name,
                                      item["campaign_name"], item["adset_name"], item["ad_name"],
                                      visits=visits, follows=follows))
-        # Keep the original daily granularity of Meta campaign breakdowns.
+    # Use the same historical range as month; preserve daily breakdown granularity.
+    for period in ranges_6m:
         for scope, dimension in (("campaign_gen", "gender"), ("campaign_age", "age"),
                                  ("campaign_pf", "publisher_platform")):
             for item in fetch(period, "campaign", "1", ("campaign_name",), dimension):
@@ -457,7 +460,7 @@ def count_value(value, label):
 
 # Pinterest async JSON reports: same format and campaign/ad levels as the
 # working reference. TOTAL_IMPRESSION is only a sparse-response check;
-# the sole exported Pinterest metric remains TOTAL_PAGE_VISIT.
+# the sole exported Pinterest metric is TOTAL_CLICK_PAGE_VISIT.
 PINTEREST_AD_FIELDS = ["CAMPAIGN_NAME", "AD_GROUP_NAME", "PIN_PROMOTION_NAME"]
 PINTEREST_CAMPAIGN_FIELDS = ["CAMPAIGN_ID", "CAMPAIGN_NAME"]
 PINTEREST_CHECK_METRIC = "TOTAL_IMPRESSION"
@@ -693,6 +696,8 @@ def fetch_pinterest_rows(account_id, account_name, token, ranges_2m, ranges_6m):
             names = [required_dimension(item, key) for key in PINTEREST_AD_FIELDS]
             if value:
                 rows.append(make_row("Pinterest", "ad", period["since"], None, account_name, *names, page_visit=value))
+    # Use the month history for campaign demographics.
+    for period in ranges_6m:
         for scope, target in (("campaign_gen", "GENDER"), ("campaign_age", "AGE_BUCKET")):
             for item in fetch(period, "CAMPAIGN_TARGETING", "TOTAL", target):
                 value = pinterest_count(item)
@@ -836,7 +841,10 @@ def publish_reports(book, owner, reports):
                                        params={"valueRenderOption": "FORMULA"}).get("values", [])
             # Never clear an unrelated worksheet or formulas in the report area.
             if previous:
-                if previous[0] != header[:old_width]:
+                # Permit only the exact former report header during migration
+                # from TOTAL_PAGE_VISIT to LPV; keep the overlap protection.
+                legacy_header = [*header[:-1], "TOTAL_PAGE_VISIT"]
+                if previous[0] not in (header[:old_width], legacy_header[:old_width]):
                     raise ExportError("Sheets output overlaps existing non-report data.")
                 for old in previous[1:]:
                     if not any(v != "" for v in old):
@@ -863,6 +871,11 @@ def publish_reports(book, owner, reports):
             "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": height,
                       "startColumnIndex": 0, "endColumnIndex": width},
             "rows": cells, "fields": "userEnteredValue"}})
+        # Write only the L1 note in the same guarded atomic publication.
+        ops.append({"updateCells": {
+            "start": {"sheetId": sheet_id, "rowIndex": 0, "columnIndex": 11},
+            "rows": [{"values": [{"note": PINTEREST_HEADER_NOTE}]}],
+            "fields": "note"}})
         if len(values) > 1:
             ops.append({"repeatCell": {
                 "range": {"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": len(values),
